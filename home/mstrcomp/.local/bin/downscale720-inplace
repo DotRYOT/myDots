@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Colors & styling
+BOLD='\033[1m'
+DIM='\033[2m'
+CYAN='\033[36m'
+GREEN='\033[32m'
+YELLOW='\033[33m'
+RED='\033[31m'
+MAGENTA='\033[35m'
+RESET='\033[0m'
+
+if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+    echo -e "${RED}✖ ffmpeg/ffprobe not installed.${RESET} Run: ${BOLD}sudo pacman -S ffmpeg${RESET}" >&2
+    exit 1
+fi
+
+DEFAULT_ROOT="/mnt/webdata/xampp/htdocs/NVP/video"
+TARGET="${1:-$DEFAULT_ROOT}"
+
+if [[ ! -e "$TARGET" ]]; then
+    echo -e "${RED}✖ Path does not exist:${RESET} $TARGET" >&2
+    exit 1
+fi
+
+LOG_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/downscale720"
+LOG_FILE="${LOG_DIR}/progress.log"
+mkdir -p "$LOG_DIR"
+
+log_event() {
+    local status="$1" file="$2" details="${3:-}"
+    printf "[%s] %-9s | %s%s\n" \
+        "$(date '+%Y-%m-%d %H:%M:%S')" \
+        "$status" \
+        "$file" \
+        "${details:+ | $details}" >> "$LOG_FILE"
+}
+
+human_size() {
+    local bytes="$1"
+    awk -v b="$bytes" 'BEGIN {
+        split("B KB MB GB TB", u);
+        s=1;
+        while (b >= 1024 && s < 5) { b/=1024; s++ }
+        printf "%.2f %s", b, u[s]
+    }'
+}
+
+format_time() {
+    local sec="${1%.*}"
+    sec="${sec:-0}"
+    printf "%02d:%02d:%02d" $((sec/3600)) $(((sec%3600)/60)) $((sec%60))
+}
+
+draw_bar() {
+    local pct="$1" speed="$2" fps="$3" eta="$4" stop_flag="$5"
+    local width=30
+    local filled=$(( pct * width / 100 ))
+    local empty=$(( width - filled ))
+    local bar=""
+    for ((i=0; i<filled; i++)); do bar+="█"; done
+    for ((i=0; i<empty; i++)); do bar+="░"; done
+
+    local hint="${DIM}[q: stop after file]${RESET}"
+    if [[ "$stop_flag" -eq 1 ]]; then
+        hint="${YELLOW}${BOLD}[Stopping after this file...]${RESET}"
+    fi
+
+    printf "\r  ${CYAN}[%s]${RESET} ${BOLD}%3d%%${RESET} ${DIM}│${RESET} %s fps ${DIM}│${RESET} %s ${DIM}│${RESET} ETA %s  %b   " \
+        "$bar" "$pct" "$fps" "$speed" "$eta" "$hint"
+}
+
+# Non-blocking check for 'q' or 'Q' key on terminal
+STOP_AFTER_CURRENT=0
+check_quit_key() {
+    if [[ "$STOP_AFTER_CURRENT" -eq 1 ]]; then
+        return 0
+    fi
+    local key=""
+    if read -rsn1 -t 0.01 key </dev/tty 2>/dev/null; then
+        if [[ "$key" == "q" || "$key" == "Q" ]]; then
+            STOP_AFTER_CURRENT=1
+        fi
+    fi
+}
+
+# Recursively collect video files
+files=()
+if [[ -f "$TARGET" ]]; then
+    files=("$TARGET")
+elif [[ -d "$TARGET" ]]; then
+    while IFS= read -r -d '' f; do
+        files+=("$f")
+    done < <(find "$TARGET" -type f ! -name "*.tmp.*" \( \
+        -iname "*.mp4" -o -iname "*.mkv" -o -iname "*.mov" -o \
+        -iname "*.avi" -o -iname "*.webm" -o -iname "*.flv" -o \
+        -iname "*.m4v" -o -iname "*.ts" \
+    \) -print0 | sort -z)
+else
+    echo -e "${RED}✖ Invalid path:${RESET} $TARGET" >&2
+    exit 1
+fi
+
+if [[ ${#files[@]} -eq 0 ]]; then
+    echo -e "${YELLOW}⚠ No supported video files found in:${RESET} $TARGET"
+    exit 0
+fi
+
+total_files=${#files[@]}
+converted_count=0
+skipped_count=0
+failed_count=0
+total_in_bytes=0
+total_out_bytes=0
+
+echo -e "\n${BOLD}${CYAN}╭──────────────────────────────────────────────────────────╮${RESET}"
+echo -e "${BOLD}${CYAN}│${RESET}  ${BOLD}NVENC 720p30 In-Place Batch Downscaler${RESET}  ${DIM}(RTX 3070 Ti)${RESET}     ${BOLD}${CYAN}│${RESET}"
+echo -e "${BOLD}${CYAN}╰──────────────────────────────────────────────────────────╯${RESET}"
+echo -e "  ${DIM}Target Root :${RESET} $TARGET"
+echo -e "  ${DIM}Log File    :${RESET} $LOG_FILE"
+echo -e "  ${DIM}Queue Size  :${RESET} $total_files file(s)  ${DIM}(Press ${BOLD}q${RESET}${DIM} to finish current file & quit)${RESET}\n"
+
+log_event "SESSION" "$TARGET" "Started batch ($total_files files queued)"
+
+CURRENT_TMP=""
+cleanup() {
+    tput cnorm 2>/dev/null || true
+    if [[ -n "$CURRENT_TMP" && -f "$CURRENT_TMP" ]]; then
+        rm -f "$CURRENT_TMP"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+process_file() {
+    local idx="$1" infile="$2"
+    local dir base ext tmpfile rel_path
+    local in_bytes out_bytes dur width height short_side orig_fps pct speed fps eta
+
+    dir="$(dirname "$infile")"
+    base="$(basename "$infile")"
+    ext="${base##*.}"
+    rel_path="${infile#"$TARGET"/}"
+    [[ "$rel_path" == "$infile" ]] && rel_path="$base"
+
+    echo -e "${BOLD}[${idx}/${total_files}]${RESET} ${MAGENTA}${rel_path}${RESET}"
+
+    in_bytes=$(stat -c%s "$infile" 2>/dev/null || echo 0)
+    dur=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$infile" 2>/dev/null || echo 0)
+    dur="${dur%.*}"
+    dur="${dur:-0}"
+
+    width=$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of default=noprint_wrappers=1:nokey=1 "$infile" 2>/dev/null || echo 0)
+    height=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of default=noprint_wrappers=1:nokey=1 "$infile" 2>/dev/null || echo 0)
+    orig_fps=$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of default=noprint_wrappers=1:nokey=1 "$infile" 2>/dev/null | awk -F/ '{if($2>0) printf "%.0f", $1/$2; else print "0"}')
+
+    if [[ "$width" -eq 0 || "$height" -eq 0 ]]; then
+        echo -e "  ${RED}✖ Skipped${RESET} ${DIM}(unreadable video stream)${RESET}\n"
+        log_event "FAILED" "$infile" "Unreadable video stream"
+        ((failed_count++)) || true
+        return 0
+    fi
+
+    short_side=$(( width < height ? width : height ))
+
+    if [[ "$short_side" -le 720 && "$orig_fps" -le 30 ]]; then
+        echo -e "  ${YELLOW}↷ Skipped${RESET} ${DIM}(already ${width}x${height} @ ${orig_fps}fps)${RESET}\n"
+        log_event "SKIPPED" "$infile" "Already ${width}x${height} @ ${orig_fps}fps"
+        ((skipped_count++)) || true
+        return 0
+    fi
+
+    echo -e "  ${DIM}Source :${RESET} ${width}x${height} @ ${orig_fps}fps  ${DIM}│${RESET}  Duration: $(format_time "$dur")  ${DIM}│${RESET}  Size: $(human_size "$in_bytes")"
+
+    tmpfile="${dir}/.${base}.tmp.${ext}"
+    CURRENT_TMP="$tmpfile"
+    rm -f "$tmpfile"
+
+    tput civis 2>/dev/null || true
+
+    speed="0.0x"
+    fps="0"
+    pct=0
+    eta="--:--"
+
+    set +e
+    while IFS='=' read -r key val; do
+        check_quit_key
+        case "$key" in
+            fps)
+                fps=$(printf "%.0f" "$val" 2>/dev/null || echo "0")
+                ;;
+            speed)
+                speed="${val// /}"
+                ;;
+            out_time_us)
+                if [[ "$dur" -gt 0 ]] && [[ "$val" =~ ^[0-9]+$ ]]; then
+                    cur_sec=$(( val / 1000000 ))
+                    pct=$(( cur_sec * 100 / dur ))
+                    [[ $pct -gt 99 ]] && pct=99
+
+                    num_speed="${speed%x}"
+                    if awk "BEGIN {exit !($num_speed > 0)}" 2>/dev/null; then
+                        rem=$(( dur - cur_sec ))
+                        [[ $rem -lt 0 ]] && rem=0
+                        eta_sec=$(awk -v r="$rem" -v s="$num_speed" 'BEGIN {printf "%.0f", r / s}')
+                        eta=$(printf "%02d:%02d" $((eta_sec/60)) $((eta_sec%60)))
+                    fi
+                fi
+                ;;
+            progress)
+                if [[ "$val" == "end" ]]; then
+                    draw_bar 100 "$speed" "$fps" "00:00" "$STOP_AFTER_CURRENT"
+                else
+                    draw_bar "$pct" "$speed" "$fps" "$eta" "$STOP_AFTER_CURRENT"
+                fi
+                ;;
+        esac
+    done < <(
+        ffmpeg -nostdin -hide_banner -loglevel error \
+            -hwaccel cuda \
+            -i "$infile" \
+            -vf "scale='if(gt(iw,ih),-2,min(720,iw))':'if(gt(iw,ih),min(720,ih),-2)',fps=fps=30:round=near" \
+            -c:v h264_nvenc -cq 24 -preset p5 -rc vbr -b:v 0 -pix_fmt yuv420p \
+            -c:a aac -b:a 128k \
+            -movflags +faststart \
+            -progress pipe:1 \
+            "$tmpfile"
+    )
+    ff_status=$?
+    set -e
+
+    tput cnorm 2>/dev/null || true
+    echo ""
+
+    if [[ $ff_status -eq 0 && -s "$tmpfile" ]]; then
+        out_bytes=$(stat -c%s "$tmpfile" 2>/dev/null || echo 0)
+        mv -f "$tmpfile" "$infile"
+        CURRENT_TMP=""
+
+        saved_pct=0
+        if [[ "$in_bytes" -gt 0 ]]; then
+            saved_pct=$(( (in_bytes - out_bytes) * 100 / in_bytes ))
+        fi
+
+        echo -e "  ${GREEN}✔ Replaced:${RESET} $(human_size "$out_bytes") ${DIM}(${saved_pct}% smaller)${RESET}\n"
+        log_event "REPLACED" "$infile" "${width}x${height}@${orig_fps}fps -> 720p30 | $(human_size "$in_bytes") -> $(human_size "$out_bytes") (-${saved_pct}%)"
+
+        ((converted_count++)) || true
+        total_in_bytes=$(( total_in_bytes + in_bytes ))
+        total_out_bytes=$(( total_out_bytes + out_bytes ))
+    else
+        rm -f "$tmpfile"
+        CURRENT_TMP=""
+        echo -e "  ${RED}✖ Failed  :${RESET} Original file left untouched\n"
+        log_event "FAILED" "$infile" "FFmpeg exited with code $ff_status"
+        ((failed_count++)) || true
+    fi
+}
+
+idx=1
+stopped_early=0
+for file in "${files[@]}"; do
+    check_quit_key
+    if [[ "$STOP_AFTER_CURRENT" -eq 1 ]]; then
+        stopped_early=1
+        break
+    fi
+
+    process_file "$idx" "$file"
+
+    if [[ "$STOP_AFTER_CURRENT" -eq 1 ]]; then
+        stopped_early=1
+        break
+    fi
+    ((idx++)) || true
+done
+
+remaining=$(( total_files - converted_count - skipped_count - failed_count ))
+
+echo -e "${BOLD}${CYAN}────────────────────────────────────────────────────────────${RESET}"
+if [[ "$stopped_early" -eq 1 ]]; then
+    echo -e "  ${YELLOW}${BOLD}Stopped safely after current video.${RESET} ${DIM}(${remaining} file(s) remaining for next run)${RESET}"
+    log_event "PAUSED" "$TARGET" "Stopped by user after $converted_count replaced, $skipped_count skipped ($remaining remaining)"
+else
+    log_event "COMPLETE" "$TARGET" "Finished batch: $converted_count replaced, $skipped_count skipped, $failed_count failed"
+fi
+
+echo -e "  ${BOLD}Summary :${RESET} ${GREEN}${converted_count} replaced${RESET}, ${YELLOW}${skipped_count} skipped${RESET}, ${RED}${failed_count} failed${RESET}"
+if [[ "$converted_count" -gt 0 ]]; then
+    echo -e "  ${BOLD}Storage :${RESET} $(human_size "$total_in_bytes") → $(human_size "$total_out_bytes")"
+fi
+echo -e "  ${BOLD}Log     :${RESET} ${DIM}${LOG_FILE}${RESET}\n"
