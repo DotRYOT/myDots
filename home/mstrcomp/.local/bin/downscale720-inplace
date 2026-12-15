@@ -1,3 +1,4 @@
+cat << 'EOF' > /home/mstrcomp/.local/bin/downscale720-inplace
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -24,13 +25,32 @@ if [[ ! -e "$TARGET" ]]; then
     exit 1
 fi
 
-DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/downscale720"
+# Anchor data directory to user home even when invoked via sudo
+DATA_DIR="/home/mstrcomp/.local/share/downscale720"
 LOG_FILE="${DATA_DIR}/progress.log"
 STATE_FILE="${DATA_DIR}/tested.db"
+STATS_FILE="${DATA_DIR}/stats.db"
 mkdir -p "$DATA_DIR"
 touch "$STATE_FILE"
 
-# Load tested file signatures into memory: "size:mtime|path" -> status
+# Load or initialize all-time cumulative stats
+cum_in_bytes=0
+cum_out_bytes=0
+cum_replaced=0
+if [[ -f "$STATS_FILE" ]]; then
+    read -r cum_in_bytes cum_out_bytes cum_replaced < "$STATS_FILE" || true
+    cum_in_bytes="${cum_in_bytes:-0}"
+    cum_out_bytes="${cum_out_bytes:-0}"
+    cum_replaced="${cum_replaced:-0}"
+fi
+
+save_stats() {
+    printf "%s %s %s\n" "$cum_in_bytes" "$cum_out_bytes" "$cum_replaced" > "$STATS_FILE"
+    if [[ -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+        chown -R "${SUDO_UID}:${SUDO_GID}" "$DATA_DIR" 2>/dev/null || true
+    fi
+}
+
 declare -A TESTED_DB=()
 while IFS=$'\t' read -r sig status path; do
     [[ -n "$sig" && -n "$path" ]] && TESTED_DB["${sig}|${path}"]="$status"
@@ -126,15 +146,17 @@ failed_count=0
 total_in_bytes=0
 total_out_bytes=0
 
+all_time_saved=$(( cum_in_bytes - cum_out_bytes ))
+
 echo -e "\n${BOLD}${CYAN}╭──────────────────────────────────────────────────────────╮${RESET}"
 echo -e "${BOLD}${CYAN}│${RESET}  ${BOLD}NVENC 720p30 In-Place Batch Downscaler${RESET}  ${DIM}(RTX 3070 Ti)${RESET}     ${BOLD}${CYAN}│${RESET}"
 echo -e "${BOLD}${CYAN}╰──────────────────────────────────────────────────────────╯${RESET}"
-echo -e "  ${DIM}Target Root :${RESET} $TARGET"
-echo -e "  ${DIM}Memory DB   :${RESET} $STATE_FILE (${#TESTED_DB[@]} remembered)"
-echo -e "  ${DIM}Log File    :${RESET} $LOG_FILE"
-echo -e "  ${DIM}Queue Size  :${RESET} $total_files file(s)  ${DIM}(Press ${BOLD}q${RESET}${DIM} to finish current file & quit)${RESET}\n"
+echo -e "  ${DIM}Target Root    :${RESET} $TARGET"
+echo -e "  ${DIM}Memory DB      :${RESET} $STATE_FILE (${#TESTED_DB[@]} remembered)"
+echo -e "  ${DIM}All-Time Saved :${RESET} ${GREEN}$(human_size "$all_time_saved")${RESET} across ${cum_replaced} video(s)"
+echo -e "  ${DIM}Queue Size     :${RESET} $total_files file(s)  ${DIM}(Press ${BOLD}q${RESET}${DIM} to finish current file & quit)${RESET}\n"
 
-log_event "SESSION" "$TARGET" "Started batch ($total_files files queued, ${#TESTED_DB[@]} in memory)"
+log_event "SESSION" "$TARGET" "Started batch ($total_files files queued, all-time saved: $(human_size "$all_time_saved"))"
 
 CURRENT_TMP=""
 cleanup() {
@@ -142,6 +164,7 @@ cleanup() {
     if [[ -n "$CURRENT_TMP" && -f "$CURRENT_TMP" ]]; then
         rm -f "$CURRENT_TMP"
     fi
+    save_stats
 }
 trap cleanup EXIT INT TERM
 
@@ -158,7 +181,6 @@ process_file() {
 
     echo -e "${BOLD}[${idx}/${total_files}]${RESET} ${MAGENTA}${rel_path}${RESET}"
 
-    # Build file signature (size:mtime) to check memory before probing
     in_bytes=$(stat -c%s "$infile" 2>/dev/null || echo 0)
     mtime=$(stat -c%Y "$infile" 2>/dev/null || echo 0)
     file_sig="${in_bytes}:${mtime}"
@@ -271,25 +293,35 @@ process_file() {
             return 0
         fi
 
+        # Preserve original file owner and permissions before replacing
+        chown --reference="$infile" "$tmpfile" 2>/dev/null || true
+        chmod --reference="$infile" "$tmpfile" 2>/dev/null || true
         mv -f "$tmpfile" "$infile"
         CURRENT_TMP=""
 
-        # Record the newly replaced file's signature so future runs skip it instantly
         new_mtime=$(stat -c%Y "$infile" 2>/dev/null || echo 0)
         record_tested "${out_bytes}:${new_mtime}" "REPLACED" "$infile"
 
-        saved_pct=$(( (in_bytes - out_bytes) * 100 / in_bytes ))
-
-        echo -e "  ${GREEN}✔ Replaced:${RESET} $(human_size "$out_bytes") ${DIM}(${saved_pct}% smaller)${RESET}\n"
-        log_event "REPLACED" "$infile" "${width}x${height}@${orig_fps}fps -> 720p30 | $(human_size "$in_bytes") -> $(human_size "$out_bytes") (-${saved_pct}%)"
+        saved_bytes=$(( in_bytes - out_bytes ))
+        saved_pct=$(( saved_bytes * 100 / in_bytes ))
 
         ((converted_count++)) || true
         total_in_bytes=$(( total_in_bytes + in_bytes ))
         total_out_bytes=$(( total_out_bytes + out_bytes ))
+
+        cum_in_bytes=$(( cum_in_bytes + in_bytes ))
+        cum_out_bytes=$(( cum_out_bytes + out_bytes ))
+        ((cum_replaced++)) || true
+        save_stats
+
+        all_time_saved=$(( cum_in_bytes - cum_out_bytes ))
+
+        echo -e "  ${GREEN}✔ Replaced:${RESET} $(human_size "$out_bytes") ${DIM}(-${saved_pct}% / saved $(human_size "$saved_bytes") │ total saved: $(human_size "$all_time_saved"))${RESET}\n"
+        log_event "REPLACED" "$infile" "${width}x${height}@${orig_fps}fps -> 720p30 | $(human_size "$in_bytes") -> $(human_size "$out_bytes") (-${saved_pct}%) | Total Saved: $(human_size "$all_time_saved")"
     else
         rm -f "$tmpfile"
         CURRENT_TMP=""
-        echo -e "  ${RED}✖ Failed  :${RESET} Original file left untouched\n"
+        echo -e "  ${RED}✖ Failed  :${RESET} Original file left untouched (check permissions if not using sudo)\n"
         log_event "FAILED" "$infile" "FFmpeg exited with code $ff_status"
         ((failed_count++)) || true
     fi
@@ -314,17 +346,22 @@ for file in "${files[@]}"; do
 done
 
 remaining=$(( total_files - converted_count - skipped_count - failed_count ))
+session_saved=$(( total_in_bytes - total_out_bytes ))
+all_time_saved=$(( cum_in_bytes - cum_out_bytes ))
 
 echo -e "${BOLD}${CYAN}────────────────────────────────────────────────────────────${RESET}"
 if [[ "$stopped_early" -eq 1 ]]; then
     echo -e "  ${YELLOW}${BOLD}Stopped safely after current video.${RESET} ${DIM}(${remaining} file(s) remaining for next run)${RESET}"
-    log_event "PAUSED" "$TARGET" "Stopped by user after $converted_count replaced, $skipped_count skipped ($remaining remaining)"
+    log_event "PAUSED" "$TARGET" "Stopped by user | Session saved: $(human_size "$session_saved") | All-time saved: $(human_size "$all_time_saved") ($remaining remaining)"
 else
-    log_event "COMPLETE" "$TARGET" "Finished batch: $converted_count replaced, $skipped_count skipped, $failed_count failed"
+    log_event "COMPLETE" "$TARGET" "Finished batch | Session saved: $(human_size "$session_saved") | All-time saved: $(human_size "$all_time_saved")"
 fi
 
-echo -e "  ${BOLD}Summary :${RESET} ${GREEN}${converted_count} replaced${RESET}, ${YELLOW}${skipped_count} skipped${RESET}, ${RED}${failed_count} failed${RESET}"
+echo -e "  ${BOLD}Summary        :${RESET} ${GREEN}${converted_count} replaced${RESET}, ${YELLOW}${skipped_count} skipped${RESET}, ${RED}${failed_count} failed${RESET}"
 if [[ "$converted_count" -gt 0 ]]; then
-    echo -e "  ${BOLD}Storage :${RESET} $(human_size "$total_in_bytes") → $(human_size "$total_out_bytes")"
+    echo -e "  ${BOLD}Session Saved  :${RESET} ${GREEN}$(human_size "$session_saved")${RESET} ${DIM}($(human_size "$total_in_bytes") → $(human_size "$total_out_bytes"))${RESET}"
 fi
-echo -e "  ${BOLD}Log     :${RESET} ${DIM}${LOG_FILE}${RESET}\n"
+echo -e "  ${BOLD}All-Time Saved :${RESET} ${GREEN}${BOLD}$(human_size "$all_time_saved")${RESET} ${DIM}across ${cum_replaced} replaced file(s)${RESET}"
+echo -e "  ${BOLD}Log            :${RESET} ${DIM}${LOG_FILE}${RESET}\n"
+EOF
+chmod +x /home/mstrcomp/.local/bin/downscale720-inplace
