@@ -1,0 +1,348 @@
+cat << 'EOF' > /home/mstrcomp/.local/bin/downscale-img-inplace
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Colors & styling
+BOLD='\033[1m'
+DIM='\033[2m'
+CYAN='\033[36m'
+GREEN='\033[32m'
+YELLOW='\033[33m'
+RED='\033[31m'
+MAGENTA='\033[35m'
+RESET='\033[0m'
+
+if ! command -v magick >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+    echo -e "${RED}✖ Missing dependencies.${RESET} Run: ${BOLD}sudo pacman -S imagemagick ffmpeg${RESET}" >&2
+    exit 1
+fi
+
+DEFAULT_ROOT="/mnt/webdata/xampp/htdocs/NVP/img/imageFiles"
+TARGET="${1:-$DEFAULT_ROOT}"
+
+MAX_IMG_DIM=1280
+MAX_GIF_DIM=720
+JPG_WEBP_QUALITY=82
+
+if [[ ! -e "$TARGET" ]]; then
+    echo -e "${RED}✖ Path does not exist:${RESET} $TARGET" >&2
+    exit 1
+fi
+
+# Anchor data directory to user home even when invoked via sudo
+DATA_DIR="/home/mstrcomp/.local/share/downscale-img"
+LOG_FILE="${DATA_DIR}/progress.log"
+STATE_FILE="${DATA_DIR}/tested.db"
+STATS_FILE="${DATA_DIR}/stats.db"
+mkdir -p "$DATA_DIR"
+touch "$STATE_FILE"
+
+cum_in_bytes=0
+cum_out_bytes=0
+cum_replaced=0
+if [[ -f "$STATS_FILE" ]]; then
+    read -r cum_in_bytes cum_out_bytes cum_replaced < "$STATS_FILE" || true
+    cum_in_bytes="${cum_in_bytes:-0}"
+    cum_out_bytes="${cum_out_bytes:-0}"
+    cum_replaced="${cum_replaced:-0}"
+fi
+
+save_stats() {
+    printf "%s %s %s\n" "$cum_in_bytes" "$cum_out_bytes" "$cum_replaced" > "$STATS_FILE"
+    if [[ -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+        chown -R "${SUDO_UID}:${SUDO_GID}" "$DATA_DIR" 2>/dev/null || true
+    fi
+}
+
+declare -A TESTED_DB=()
+while IFS=$'\t' read -r sig status path; do
+    [[ -n "$sig" && -n "$path" ]] && TESTED_DB["${sig}|${path}"]="$status"
+done < "$STATE_FILE"
+
+record_tested() {
+    local sig="$1" status="$2" path="$3"
+    TESTED_DB["${sig}|${path}"]="$status"
+    printf "%s\t%s\t%s\n" "$sig" "$status" "$path" >> "$STATE_FILE"
+}
+
+log_event() {
+    local status="$1" file="$2" details="${3:-}"
+    printf "[%s] %-9s | %s%s\n" \
+        "$(date '+%Y-%m-%d %H:%M:%S')" \
+        "$status" \
+        "$file" \
+        "${details:+ | $details}" >> "$LOG_FILE"
+}
+
+human_size() {
+    local bytes="$1"
+    awk -v b="$bytes" 'BEGIN {
+        split("B KB MB GB TB", u);
+        s=1;
+        while (b >= 1024 && s < 5) { b/=1024; s++ }
+        printf "%.2f %s", b, u[s]
+    }'
+}
+
+draw_progress() {
+    local current="$1" total="$2" label="$3" stop_flag="$4"
+    local pct=$(( current * 100 / total ))
+    local width=30
+    local filled=$(( pct * width / 100 ))
+    local empty=$(( width - filled ))
+    local bar=""
+    for ((i=0; i<filled; i++)); do bar+="█"; done
+    for ((i=0; i<empty; i++)); do bar+="░"; done
+
+    local hint="${DIM}[q: stop after file]${RESET}"
+    if [[ "$stop_flag" -eq 1 ]]; then
+        hint="${YELLOW}${BOLD}[Stopping after this file...]${RESET}"
+    fi
+
+    printf "\r  ${CYAN}[%s]${RESET} ${BOLD}%3d%%${RESET} ${DIM}│${RESET} %-18s %b   " \
+        "$bar" "$pct" "$label" "$hint"
+}
+
+STOP_AFTER_CURRENT=0
+check_quit_key() {
+    if [[ "$STOP_AFTER_CURRENT" -eq 1 ]]; then
+        return 0
+    fi
+    local key=""
+    if read -rsn1 -t 0.01 key </dev/tty 2>/dev/null; then
+        if [[ "$key" == "q" || "$key" == "Q" ]]; then
+            STOP_AFTER_CURRENT=1
+        fi
+    fi
+}
+
+files=()
+if [[ -f "$TARGET" ]]; then
+    files=("$TARGET")
+elif [[ -d "$TARGET" ]]; then
+    while IFS= read -r -d '' f; do
+        files+=("$f")
+    done < <(find "$TARGET" -type f ! -name "*.tmp.*" \( \
+        -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" -o \
+        -iname "*.webp" -o -iname "*.gif" \
+    \) -print0 | sort -z)
+else
+    echo -e "${RED}✖ Invalid path:${RESET} $TARGET" >&2
+    exit 1
+fi
+
+if [[ ${#files[@]} -eq 0 ]]; then
+    echo -e "${YELLOW}⚠ No supported image/GIF files found in:${RESET} $TARGET"
+    exit 0
+fi
+
+total_files=${#files[@]}
+converted_count=0
+skipped_count=0
+failed_count=0
+total_in_bytes=0
+total_out_bytes=0
+
+all_time_saved=$(( cum_in_bytes - cum_out_bytes ))
+
+echo -e "\n${BOLD}${CYAN}╭──────────────────────────────────────────────────────────╮${RESET}"
+echo -e "${BOLD}${CYAN}│${RESET}  ${BOLD}In-Place Image & GIF Compressor${RESET}  ${DIM}(${MAX_IMG_DIM}px img / ${MAX_GIF_DIM}px gif)${RESET}  ${BOLD}${CYAN}│${RESET}"
+echo -e "${BOLD}${CYAN}╰──────────────────────────────────────────────────────────╯${RESET}"
+echo -e "  ${DIM}Target Root    :${RESET} $TARGET"
+echo -e "  ${DIM}Memory DB      :${RESET} $STATE_FILE (${#TESTED_DB[@]} remembered)"
+echo -e "  ${DIM}All-Time Saved :${RESET} ${GREEN}$(human_size "$all_time_saved")${RESET} across ${cum_replaced} file(s)"
+echo -e "  ${DIM}Queue Size     :${RESET} $total_files file(s)  ${DIM}(Press ${BOLD}q${RESET}${DIM} to finish current file & quit)${RESET}\n"
+
+log_event "SESSION" "$TARGET" "Started batch ($total_files files queued, all-time saved: $(human_size "$all_time_saved"))"
+
+CURRENT_TMP=""
+cleanup() {
+    tput cnorm 2>/dev/null || true
+    if [[ -n "$CURRENT_TMP" && -f "$CURRENT_TMP" ]]; then
+        rm -f "$CURRENT_TMP"
+    fi
+    save_stats
+}
+trap cleanup EXIT INT TERM
+
+process_file() {
+    local idx="$1" infile="$2"
+    local dir base ext ext_lower tmpfile rel_path
+    local in_bytes mtime file_sig out_bytes width height status
+
+    dir="$(dirname "$infile")"
+    base="$(basename "$infile")"
+    ext="${base##*.}"
+    ext_lower="${ext,,}"
+    rel_path="${infile#"$TARGET"/}"
+    [[ "$rel_path" == "$infile" ]] && rel_path="$base"
+
+    echo -e "${BOLD}[${idx}/${total_files}]${RESET} ${MAGENTA}${rel_path}${RESET}"
+
+    in_bytes=$(stat -c%s "$infile" 2>/dev/null || echo 0)
+    mtime=$(stat -c%Y "$infile" 2>/dev/null || echo 0)
+    file_sig="${in_bytes}:${mtime}"
+
+    if [[ -v TESTED_DB["${file_sig}|${infile}"] ]]; then
+        prev_status="${TESTED_DB["${file_sig}|${infile}"]}"
+        echo -e "  ${YELLOW}↷ Skipped${RESET} ${DIM}(already tested: ${prev_status})${RESET}\n"
+        ((skipped_count++)) || true
+        return 0
+    fi
+
+    read -r width height < <(magick identify -ping -format "%w %h\n" "${infile}[0]" 2>/dev/null || echo "0 0")
+
+    if [[ "${width:-0}" -eq 0 || "${height:-0}" -eq 0 ]]; then
+        echo -e "  ${RED}✖ Skipped${RESET} ${DIM}(unreadable image)${RESET}\n"
+        log_event "FAILED" "$infile" "Unreadable image file"
+        ((failed_count++)) || true
+        return 0
+    fi
+
+    echo -e "  ${DIM}Source :${RESET} ${width}x${height} (${ext_lower^^})  ${DIM}│${RESET}  Size: $(human_size "$in_bytes")"
+
+    tmpfile="${dir}/.${base}.tmp.${ext}"
+    CURRENT_TMP="$tmpfile"
+    rm -f "$tmpfile"
+
+    tput civis 2>/dev/null || true
+    check_quit_key
+
+    set +e
+    if [[ "$ext_lower" == "gif" ]]; then
+        draw_progress "$idx" "$total_files" "Optimizing GIF..." "$STOP_AFTER_CURRENT"
+        ffmpeg -nostdin -hide_banner -loglevel error \
+            -i "$infile" \
+            -vf "fps=fps=30:round=near,scale='if(gt(iw,ih),min(${MAX_GIF_DIM},iw),-2)':'if(gt(iw,ih),-2,min(${MAX_GIF_DIM},ih))':flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3" \
+            -loop 0 \
+            "$tmpfile"
+        status=$?
+    else
+        draw_progress "$idx" "$total_files" "Compressing IMG..." "$STOP_AFTER_CURRENT"
+        case "$ext_lower" in
+            jpg|jpeg)
+                magick "$infile" \
+                    -auto-orient \
+                    -resize "${MAX_IMG_DIM}x${MAX_IMG_DIM}>" \
+                    -strip \
+                    -sampling-factor 4:2:0 \
+                    -quality "$JPG_WEBP_QUALITY" \
+                    -interlace Plane \
+                    "$tmpfile"
+                status=$?
+                ;;
+            webp)
+                magick "$infile" \
+                    -auto-orient \
+                    -resize "${MAX_IMG_DIM}x${MAX_IMG_DIM}>" \
+                    -strip \
+                    -quality "$JPG_WEBP_QUALITY" \
+                    "$tmpfile"
+                status=$?
+                ;;
+            png)
+                magick "$infile" \
+                    -auto-orient \
+                    -resize "${MAX_IMG_DIM}x${MAX_IMG_DIM}>" \
+                    -strip \
+                    -define png:compression-level=9 \
+                    "$tmpfile"
+                status=$?
+                ;;
+            *)
+                status=1
+                ;;
+        esac
+    fi
+    set -e
+
+    check_quit_key
+    draw_progress "$idx" "$total_files" "Done" "$STOP_AFTER_CURRENT"
+    tput cnorm 2>/dev/null || true
+    echo ""
+
+    if [[ $status -eq 0 && -s "$tmpfile" ]]; then
+        out_bytes=$(stat -c%s "$tmpfile" 2>/dev/null || echo 0)
+
+        if [[ "$out_bytes" -ge "$in_bytes" ]]; then
+            rm -f "$tmpfile"
+            CURRENT_TMP=""
+            record_tested "$file_sig" "KEPT_ORIG" "$infile"
+            echo -e "  ${YELLOW}↷ Kept Orig:${RESET} New file ($(human_size "$out_bytes")) was not smaller than $(human_size "$in_bytes")\n"
+            log_event "KEPT_ORIG" "$infile" "Output $(human_size "$out_bytes") >= input $(human_size "$in_bytes")"
+            ((skipped_count++)) || true
+            return 0
+        fi
+
+        # Preserve original file owner and permissions before replacing
+        chown --reference="$infile" "$tmpfile" 2>/dev/null || true
+        chmod --reference="$infile" "$tmpfile" 2>/dev/null || true
+        mv -f "$tmpfile" "$infile"
+        CURRENT_TMP=""
+
+        new_mtime=$(stat -c%Y "$infile" 2>/dev/null || echo 0)
+        record_tested "${out_bytes}:${new_mtime}" "REPLACED" "$infile"
+
+        saved_bytes=$(( in_bytes - out_bytes ))
+        saved_pct=$(( saved_bytes * 100 / in_bytes ))
+
+        ((converted_count++)) || true
+        total_in_bytes=$(( total_in_bytes + in_bytes ))
+        total_out_bytes=$(( total_out_bytes + out_bytes ))
+
+        cum_in_bytes=$(( cum_in_bytes + in_bytes ))
+        cum_out_bytes=$(( cum_out_bytes + out_bytes ))
+        ((cum_replaced++)) || true
+        save_stats
+
+        all_time_saved=$(( cum_in_bytes - cum_out_bytes ))
+
+        echo -e "  ${GREEN}✔ Replaced:${RESET} $(human_size "$out_bytes") ${DIM}(-${saved_pct}% / saved $(human_size "$saved_bytes") │ total saved: $(human_size "$all_time_saved"))${RESET}\n"
+        log_event "REPLACED" "$infile" "${width}x${height} (${ext_lower}) | $(human_size "$in_bytes") -> $(human_size "$out_bytes") (-${saved_pct}%) | Total Saved: $(human_size "$all_time_saved")"
+    else
+        rm -f "$tmpfile"
+        CURRENT_TMP=""
+        echo -e "  ${RED}✖ Failed  :${RESET} Original file left untouched\n"
+        log_event "FAILED" "$infile" "Exited with code $status"
+        ((failed_count++)) || true
+    fi
+}
+
+idx=1
+stopped_early=0
+for file in "${files[@]}"; do
+    check_quit_key
+    if [[ "$STOP_AFTER_CURRENT" -eq 1 ]]; then
+        stopped_early=1
+        break
+    fi
+
+    process_file "$idx" "$file"
+
+    if [[ "$STOP_AFTER_CURRENT" -eq 1 ]]; then
+        stopped_early=1
+        break
+    fi
+    ((idx++)) || true
+done
+
+remaining=$(( total_files - converted_count - skipped_count - failed_count ))
+session_saved=$(( total_in_bytes - total_out_bytes ))
+all_time_saved=$(( cum_in_bytes - cum_out_bytes ))
+
+echo -e "${BOLD}${CYAN}────────────────────────────────────────────────────────────${RESET}"
+if [[ "$stopped_early" -eq 1 ]]; then
+    echo -e "  ${YELLOW}${BOLD}Stopped safely after current file.${RESET} ${DIM}(${remaining} file(s) remaining for next run)${RESET}"
+    log_event "PAUSED" "$TARGET" "Stopped by user | Session saved: $(human_size "$session_saved") | All-time saved: $(human_size "$all_time_saved") ($remaining remaining)"
+else
+    log_event "COMPLETE" "$TARGET" "Finished batch | Session saved: $(human_size "$session_saved") | All-time saved: $(human_size "$all_time_saved")"
+fi
+
+echo -e "  ${BOLD}Summary        :${RESET} ${GREEN}${converted_count} replaced${RESET}, ${YELLOW}${skipped_count} skipped${RESET}, ${RED}${failed_count} failed${RESET}"
+if [[ "$converted_count" -gt 0 ]]; then
+    echo -e "  ${BOLD}Session Saved  :${RESET} ${GREEN}$(human_size "$session_saved")${RESET} ${DIM}($(human_size "$total_in_bytes") → $(human_size "$total_out_bytes"))${RESET}"
+fi
+echo -e "  ${BOLD}All-Time Saved :${RESET} ${GREEN}${BOLD}$(human_size "$all_time_saved")${RESET} ${DIM}across ${cum_replaced} replaced file(s)${RESET}"
+echo -e "  ${BOLD}Log            :${RESET} ${DIM}${LOG_FILE}${RESET}\n"
+EOF
+chmod +x /home/mstrcomp/.local/bin/downscale-img-inplace
