@@ -1,0 +1,35 @@
+cat << 'EOF' > /home/mstrcomp/.local/bin/sync-images-json
+#!/usr/bin/env bash
+set -euo pipefail
+
+python3 - << 'PYEOF'
+import json, os, shutil
+
+json_path = "/mnt/webdata/xampp/htdocs/NVP/img/imageFiles/images.json"
+bak_path = json_path + ".bak"
+web_root = "/mnt/webdata/xampp/htdocs/NVP"
+
+shutil.copy2(json_path, bak_path)
+
+with open(json_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+updated = 0
+for item in data:
+    p = item.get("image_path", "")
+    if not p or p.lower().endswith(".webp"):
+        continue
+    base, _ = os.path.splitext(p)
+    webp_rel = base + ".webp"
+    webp_abs = web_root + webp_rel
+    if os.path.exists(webp_abs):
+        item["image_path"] = webp_rel
+        updated += 1
+
+with open(json_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=4)
+
+print(f"Backup saved to {bak_path}")
+print(f"Updated {updated} image_path entries to .webp")
+PYEOF
+EOF
