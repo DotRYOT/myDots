@@ -1,3 +1,11 @@
+# pip install cairosvg
+
+#python -m venv ~/.venvs/svg2png
+# ~/.venvs/svg2png/bin/pip install cairosvg
+# ~/.venvs/svg2png/bin/python convert.py
+
+# ~/.venvs/svg2png/bin/python ~/convert.py favicon.svg output.png "" 512
+
 import sys
 import cairosvg
 
